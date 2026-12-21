@@ -2,9 +2,9 @@ pub mod profiles;
 pub mod vpn;
 
 use gpui::{
-    App, AppContext, Bounds, Context, InteractiveElement, IntoElement, ParentElement, QuitMode,
-    Render, StatefulInteractiveElement, Styled, TaskExt, Window, WindowBounds, WindowOptions, div,
-    px, rgb, size,
+    App, AppContext, Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    QuitMode, Render, ResizeEdge, StatefulInteractiveElement, Styled, TaskExt, Window,
+    WindowBounds, WindowDecorations, WindowOptions, div, px, rgb, size,
 };
 
 use anyhow::anyhow;
@@ -794,8 +794,77 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn window_action_button(
+    id: &'static str,
+    label: &'static str,
+    hover_background: u32,
+    action: impl Fn(&mut Window) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .size(px(32.0))
+        .rounded_md()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_sm()
+        .text_color(rgb(TEXT))
+        .cursor_pointer()
+        .hover(move |style| style.bg(rgb(hover_background)))
+        .on_click(move |_, window, _| action(window))
+        .child(label)
+}
+
+fn resize_handle(id: &'static str, edge: ResizeEdge) -> impl IntoElement {
+    let handle = match edge {
+        ResizeEdge::Top => div()
+            .id(id)
+            .absolute()
+            .top_0()
+            .left(px(8.0))
+            .right(px(8.0))
+            .h(px(6.0)),
+        ResizeEdge::Bottom => div()
+            .id(id)
+            .absolute()
+            .bottom_0()
+            .left(px(8.0))
+            .right(px(8.0))
+            .h(px(6.0)),
+        ResizeEdge::Left => div()
+            .id(id)
+            .absolute()
+            .left_0()
+            .top(px(8.0))
+            .bottom(px(8.0))
+            .w(px(6.0)),
+        ResizeEdge::Right => div()
+            .id(id)
+            .absolute()
+            .right_0()
+            .top(px(8.0))
+            .bottom(px(8.0))
+            .w(px(6.0)),
+        ResizeEdge::TopLeft => div().id(id).absolute().top_0().left_0().size(px(10.0)),
+        ResizeEdge::TopRight => div().id(id).absolute().top_0().right_0().size(px(10.0)),
+        ResizeEdge::BottomLeft => div().id(id).absolute().bottom_0().left_0().size(px(10.0)),
+        ResizeEdge::BottomRight => div().id(id).absolute().bottom_0().right_0().size(px(10.0)),
+    };
+
+    handle
+        .bg(rgb(BG))
+        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+            window.start_window_resize(edge);
+        })
+}
+
 impl Render for OpenVpnApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Client-side decorations let OpenRusty draw its own title bar and controls.
+        // The narrow resize hit areas below delegate resizing to the Linux compositor.
+        window.set_client_inset(px(6.0));
+        window.set_window_title("OpenRusty — OpenVPN Client");
+
         let selected_page = self.selected_page;
         let page_content = match selected_page {
             "Dashboard" => self.dashboard(cx).into_any_element(),
@@ -805,30 +874,45 @@ impl Render for OpenVpnApp {
         };
 
         div()
+            .relative()
             .flex()
+            .flex_col()
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
+            .border_1()
+            .border_color(rgb(PANEL_BORDER))
+            // --------------------------------------------------
+            // CUSTOM TITLE BAR / WINDOW CHROME
+            // --------------------------------------------------
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .w(px(220.0))
-                    .h_full()
-                    .p_4()
-                    .gap_6()
-                    .bg(rgb(SIDEBAR))
-                    .border_r_1()
+                    .items_center()
+                    .w_full()
+                    .h(px(48.0))
+                    .px_3()
+                    .gap_3()
+                    .bg(rgb(0x101827))
+                    .border_b_1()
                     .border_color(rgb(PANEL_BORDER))
+                    // This region is draggable. Controls are outside it, so they
+                    // cannot accidentally start a window-move operation.
                     .child(
                         div()
+                            .id("window-drag-region")
                             .flex()
+                            .flex_1()
+                            .h_full()
                             .items_center()
                             .gap_3()
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move();
+                            })
                             .child(
                                 div()
-                                    .size(px(36.0))
-                                    .rounded_lg()
+                                    .size(px(28.0))
+                                    .rounded_md()
                                     .bg(rgb(BLUE))
                                     .flex()
                                     .items_center()
@@ -840,80 +924,161 @@ impl Render for OpenVpnApp {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .child(div().text_lg().text_color(rgb(TEXT)).child("OpenRusty"))
+                                    .gap_0()
+                                    .child(div().text_sm().text_color(rgb(TEXT)).child("OpenRusty"))
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(rgb(MUTED))
-                                            .child("OpenVPN Client"),
+                                            .child("OPENVPN DESKTOP CLIENT"),
                                     ),
                             ),
                     )
+                    // Minimize
+                    .child(window_action_button(
+                        "window-minimize",
+                        "−",
+                        0x263449,
+                        |window| window.minimize_window(),
+                    ))
+                    // Maximize / restore
+                    .child(window_action_button(
+                        "window-maximize",
+                        "□",
+                        0x263449,
+                        |window| window.zoom_window(),
+                    ))
+                    // Close
+                    .child(window_action_button(
+                        "window-close",
+                        "×",
+                        0xB42336,
+                        |window| window.remove_window(),
+                    )),
+            )
+            // --------------------------------------------------
+            // APPLICATION BODY
+            // --------------------------------------------------
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    // Sidebar remains fixed while the page content scrolls.
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_2()
-                            .child(self.navigation_item(
-                                "Dashboard",
-                                "◫",
-                                selected_page == "Dashboard",
-                                cx,
-                            ))
-                            .child(self.navigation_item(
-                                "Profiles",
-                                "▤",
-                                selected_page == "Profiles",
-                                cx,
-                            ))
-                            .child(self.navigation_item("Logs", "≡", selected_page == "Logs", cx))
-                            .child(self.navigation_item(
-                                "Settings",
-                                "⚙",
-                                selected_page == "Settings",
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .mt_auto()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("OpenRusty v0.1.0"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .h_full()
-                    .p_6()
-                    .gap_5()
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
+                            .w(px(220.0))
+                            .h_full()
+                            .p_4()
+                            .gap_6()
+                            .bg(rgb(SIDEBAR))
+                            .border_r_1()
+                            .border_color(rgb(PANEL_BORDER))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("WORKSPACE"))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child("VPN CLIENT / OVERVIEW"),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(self.navigation_item(
+                                        "Dashboard",
+                                        "◫",
+                                        selected_page == "Dashboard",
+                                        cx,
+                                    ))
+                                    .child(self.navigation_item(
+                                        "Profiles",
+                                        "▤",
+                                        selected_page == "Profiles",
+                                        cx,
+                                    ))
+                                    .child(self.navigation_item(
+                                        "Logs",
+                                        "≡",
+                                        selected_page == "Logs",
+                                        cx,
+                                    ))
+                                    .child(self.navigation_item(
+                                        "Settings",
+                                        "⚙",
+                                        selected_page == "Settings",
+                                        cx,
+                                    )),
                             )
                             .child(
                                 div()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgb(PANEL))
-                                    .text_sm()
+                                    .mt_auto()
+                                    .text_xs()
                                     .text_color(rgb(MUTED))
-                                    .child(format!("Engine: {}", self.vpn_state)),
+                                    .child("OpenRusty v0.1.0"),
                             ),
                     )
-                    .child(page_content),
+                    // Main content column.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .h_full()
+                            .p_6()
+                            .gap_5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(MUTED))
+                                            .child("VPN CLIENT / OVERVIEW"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(rgb(PANEL))
+                                            .text_sm()
+                                            .text_color(rgb(MUTED))
+                                            .child(format!("Engine: {}", self.vpn_state)),
+                                    ),
+                            )
+                            // One bounded scroll viewport for each page. This makes
+                            // long profile lists, logs and dashboard sections reachable
+                            // without moving the title bar or sidebar.
+                            .child(
+                                div()
+                                    .id("page-scroll")
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .w_full()
+                                    .overflow_y_scroll()
+                                    .child(page_content),
+                            ),
+                    ),
             )
+            // --------------------------------------------------
+            // CLIENT-SIDE WINDOW RESIZE HIT AREAS
+            // --------------------------------------------------
+            // These are transparent 6–10 px strips. The Linux compositor performs
+            // the actual resize, so resizing works under both Wayland and X11.
+            .child(resize_handle("resize-top", ResizeEdge::Top))
+            .child(resize_handle("resize-bottom", ResizeEdge::Bottom))
+            .child(resize_handle("resize-left", ResizeEdge::Left))
+            .child(resize_handle("resize-right", ResizeEdge::Right))
+            .child(resize_handle("resize-top-left", ResizeEdge::TopLeft))
+            .child(resize_handle("resize-top-right", ResizeEdge::TopRight))
+            .child(resize_handle("resize-bottom-left", ResizeEdge::BottomLeft))
+            .child(resize_handle(
+                "resize-bottom-right",
+                ResizeEdge::BottomRight,
+            ))
     }
 }
 
@@ -928,6 +1093,13 @@ fn main() {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    window_decorations: Some(WindowDecorations::Client),
+                    is_movable: true,
+                    app_owns_titlebar_drag: true,
+                    is_resizable: true,
+                    is_minimizable: true,
+                    window_min_size: Some(size(px(860.0), px(560.0))),
                     ..Default::default()
                 },
                 move |_, cx| cx.new(move |cx| OpenVpnApp::new(store, cx)),
