@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 
@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::profiles::VpnProfile;
 
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+const MANAGEMENT_SOCKET_NAME: &str = "m.sock";
 
 pub struct OpenVpnProcess {
     child: Child,
@@ -26,20 +27,21 @@ impl OpenVpnProcess {
             profile.source_path.display()
         );
 
-        let runtime_dir = create_private_runtime_dir()?;
-        let socket_path = runtime_dir.join(format!("mgmt-{}.sock", Uuid::new_v4()));
+        let (runtime_dir, socket_path) = create_private_runtime_dir()?;
+
         let socket_path_len = socket_path.as_os_str().as_bytes().len();
+
         if socket_path_len > MAX_UNIX_SOCKET_PATH_BYTES {
             let _ = fs::remove_dir(&runtime_dir);
+
             bail!(
-                "management socket path is too long: {} bytes",
+                "Management socket path exceeds Linux limit: {} bytes",
                 socket_path_len
             );
         }
 
-        // OpenVPN resolves relative certificate/key paths relative to its
-        // working directory. Starting in the profile directory preserves that
-        // behavior for ordinary .ovpn files that reference sibling files.
+        // Preserve relative certificate and key references
+        // in the original .ovpn configuration.
         let config_dir = profile
             .source_path
             .parent()
@@ -56,7 +58,12 @@ impl OpenVpnProcess {
             .arg("--management-log-cache")
             .arg("200")
             .arg("--verb")
-            .arg("3")
+            .arg("4")
+            .arg("--data-ciphers")
+            .arg("AES-256-GCM:AES-128-GCM:AES-256-CBC")
+            .arg("--auth-retry")
+            .arg("interact")
+            .arg("--auth-nocache")
             .current_dir(config_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
@@ -65,11 +72,13 @@ impl OpenVpnProcess {
 
         let child = match child_result {
             Ok(child) => child,
+
             Err(error) => {
                 let _ = fs::remove_dir(&runtime_dir);
+
                 return Err(error).with_context(|| {
                     format!(
-                        "could not start OpenVPN executable '{}'. Is OpenVPN installed?",
+                        "Could not start OpenVPN executable '{}'. Is OpenVPN installed?",
                         openvpn_binary.display()
                     )
                 });
@@ -99,6 +108,7 @@ impl OpenVpnProcess {
         if self.child.try_wait()?.is_none() {
             self.child.kill()?;
         }
+
         Ok(())
     }
 
@@ -107,30 +117,92 @@ impl OpenVpnProcess {
     }
 }
 
-fn create_private_runtime_dir() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+// --------------------------------------------------
+// PRIVATE RUNTIME DIRECTORY
+// --------------------------------------------------
 
-    let runtime_dir = base.join(format!("openrusty-{}", Uuid::new_v4()));
-    fs::create_dir(&runtime_dir).with_context(|| {
-        format!(
-            "could not create runtime directory {}",
-            runtime_dir.display()
-        )
-    })?;
+fn create_private_runtime_dir() -> Result<(PathBuf, PathBuf)> {
+    let session_id = Uuid::new_v4().simple().to_string();
 
-    if let Err(error) = fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)) {
-        let _ = fs::remove_dir(&runtime_dir);
-        return Err(error).context("could not restrict runtime directory permissions");
+    // Short directory name instead of openrusty-<UUID>.
+    let directory_name = format!("or-{session_id}");
+
+    let mut bases: Vec<PathBuf> = Vec::new();
+
+    // Prefer the user's runtime directory.
+    if let Some(xdg_runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        bases.push(PathBuf::from(xdg_runtime));
     }
 
-    Ok(runtime_dir)
+    // Short, predictable fallback.
+    bases.push(PathBuf::from("/tmp"));
+
+    // Additional system temporary directory fallback.
+    let system_temp = std::env::temp_dir();
+
+    if !bases.contains(&system_temp) {
+        bases.push(system_temp);
+    }
+
+    let mut last_error: Option<io::Error> = None;
+
+    for base in bases {
+        let runtime_dir = base.join(&directory_name);
+
+        // A short socket filename.
+        let socket_path = runtime_dir.join(MANAGEMENT_SOCKET_NAME);
+
+        let path_length = socket_path.as_os_str().as_bytes().len();
+
+        // Try the next base directory if this path is too long.
+        if path_length > MAX_UNIX_SOCKET_PATH_BYTES {
+            continue;
+        }
+
+        // Create the directory with restrictive permissions.
+        let mut builder = fs::DirBuilder::new();
+
+        builder.mode(0o700);
+
+        match builder.create(&runtime_dir) {
+            Ok(()) => {}
+
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        }
+
+        // Explicitly enforce permissions.
+        if let Err(error) = fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)) {
+            let _ = fs::remove_dir(&runtime_dir);
+
+            last_error = Some(error);
+            continue;
+        }
+
+        return Ok((runtime_dir, socket_path));
+    }
+
+    if let Some(error) = last_error {
+        return Err(error).context("Could not create a private OpenVPN runtime directory");
+    }
+
+    bail!(
+        "Could not create a short management socket path. \
+         All available runtime directories exceed the Linux \
+         Unix socket pathname limit of 107 bytes."
+    )
 }
+
+// --------------------------------------------------
+// PROCESS CLEANUP
+// --------------------------------------------------
 
 impl Drop for OpenVpnProcess {
     fn drop(&mut self) {
-        // Do not leave an OpenVPN child running if its owning manager disappears.
+        // Never leave an OpenVPN child running after its
+        // owning process manager is dropped.
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();

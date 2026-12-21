@@ -5,6 +5,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use zeroize::Zeroizing;
+
 use super::events::{ManagementEvent, parse_management_line};
 
 /// A single connection to OpenVPN's Unix-domain management socket.
@@ -90,6 +92,28 @@ impl ManagementClient {
         self.send_command("hold release")
     }
 
+    /// Send an auth-user-pass username and password without logging either value.
+    pub fn send_auth_credentials(&mut self, username: &str, password: &str) -> io::Result<()> {
+        let username = quote_management_argument(username)?;
+        let password = quote_management_argument(password)?;
+        let username_command = Zeroizing::new(format!("username \"Auth\" {}", username.as_str()));
+        let password_command = Zeroizing::new(format!("password \"Auth\" {}", password.as_str()));
+        self.send_command(&username_command)?;
+        self.send_command(&password_command)
+    }
+
+    pub fn send_auth_username(&mut self, username: &str) -> io::Result<()> {
+        let username = quote_management_argument(username)?;
+        let command = Zeroizing::new(format!("username \"Auth\" {}", username.as_str()));
+        self.send_command(&command)
+    }
+
+    pub fn send_private_key_password(&mut self, password: &str) -> io::Result<()> {
+        let password = quote_management_argument(password)?;
+        let command = Zeroizing::new(format!("password \"Private Key\" {}", password.as_str()));
+        self.send_command(&command)
+    }
+
     /// Ask OpenVPN to terminate gracefully.
     pub fn terminate(&mut self) -> io::Result<()> {
         self.send_command("signal SIGTERM")
@@ -108,6 +132,29 @@ impl Drop for ManagementClient {
             let _ = reader_thread.join();
         }
     }
+}
+
+fn quote_management_argument(value: &str) -> io::Result<Zeroizing<String>> {
+    if value
+        .chars()
+        .any(|ch| ch == '\n' || ch == '\r' || ch == '\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credential contains a forbidden line-break or NUL character",
+        ));
+    }
+
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for ch in value.chars() {
+        if ch == '\\' || ch == '"' {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    Ok(Zeroizing::new(quoted))
 }
 
 fn validate_command(command: &str) -> io::Result<()> {

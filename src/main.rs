@@ -6,69 +6,90 @@ use gpui::{
     Render, StatefulInteractiveElement, Styled, TaskExt, Window, WindowBounds, WindowOptions, div,
     px, rgb, size,
 };
+
+use anyhow::anyhow;
 use gpui_platform::application;
 use rfd::AsyncFileDialog;
 
-use anyhow::anyhow;
-
 use profiles::{MAX_PROFILE_SIZE_BYTES, ProfileStore, VpnProfile, parse_ovpn};
-
-// --------------------------------------------------
-// THEME
-// --------------------------------------------------
+use vpn::{VpnRuntime, VpnRuntimeUpdate, VpnState};
 
 const BG: u32 = 0x0B0F19;
 const SIDEBAR: u32 = 0x111827;
 const PANEL: u32 = 0x171F2E;
 const PANEL_BORDER: u32 = 0x293548;
-
 const TEXT: u32 = 0xF1F5F9;
 const MUTED: u32 = 0x94A3B8;
-
 const GREEN: u32 = 0x22C55E;
 const BLUE: u32 = 0x3B82F6;
 const RED: u32 = 0xF87171;
-
-// --------------------------------------------------
-// APPLICATION
-// --------------------------------------------------
+const AMBER: u32 = 0xF59E0B;
 
 struct OpenVpnApp {
     selected_page: &'static str,
-
     profiles: Vec<VpnProfile>,
-
     selected_profile_id: Option<String>,
-
+    active_profile_id: Option<String>,
     store: ProfileStore,
-
-    // (message, is_error)
+    vpn_runtime: VpnRuntime,
+    vpn_state: VpnState,
+    bytes_in: u64,
+    bytes_out: u64,
+    logs: Vec<String>,
     notice: Option<(String, bool)>,
 }
 
 impl OpenVpnApp {
-    fn new(store: ProfileStore) -> Self {
+    fn new(store: ProfileStore, cx: &mut Context<Self>) -> Self {
         let (profiles, notice) = match store.load() {
             Ok(profiles) => (profiles, None),
-
             Err(error) => (
                 Vec::new(),
                 Some((format!("Could not load profiles: {error:#}"), true)),
             ),
         };
 
+        let (vpn_runtime, updates) =
+            VpnRuntime::start().expect("Could not start the VPN worker thread");
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(update) = updates.recv().await {
+                if this
+                    .update(cx, |app, cx| app.apply_runtime_update(update, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             selected_page: "Dashboard",
             profiles,
             selected_profile_id: None,
+            active_profile_id: None,
             store,
+            vpn_runtime,
+            vpn_state: VpnState::Disconnected,
+            bytes_in: 0,
+            bytes_out: 0,
+            logs: Vec::new(),
             notice,
         }
     }
 
-    // --------------------------------------------------
-    // NAVIGATION
-    // --------------------------------------------------
+    fn apply_runtime_update(&mut self, update: VpnRuntimeUpdate, cx: &mut Context<Self>) {
+        self.vpn_state = update.state;
+        self.active_profile_id = update.active_profile_id;
+        self.bytes_in = update.bytes_in;
+        self.bytes_out = update.bytes_out;
+        self.logs = update.logs;
+        if let Some(message) = update.notice {
+            self.notice = Some((message, update.notice_is_error));
+        }
+        cx.notify();
+    }
 
     fn navigation_item(
         &self,
@@ -78,7 +99,6 @@ impl OpenVpnApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let background = if active { 0x253247 } else { SIDEBAR };
-
         let foreground = if active { TEXT } else { MUTED };
 
         div()
@@ -102,10 +122,6 @@ impl OpenVpnApp {
             .child(label)
     }
 
-    // --------------------------------------------------
-    // STATISTICS CARD
-    // --------------------------------------------------
-
     fn stat_card(
         title: &'static str,
         value: String,
@@ -126,33 +142,94 @@ impl OpenVpnApp {
             .child(div().text_xs().text_color(rgb(MUTED)).child(description))
     }
 
-    // --------------------------------------------------
-    // PROFILE SELECTION
-    // --------------------------------------------------
+    fn request_connect(&mut self, cx: &mut Context<Self>) {
+        let Some(selected_id) = self.selected_profile_id.as_deref() else {
+            self.notice = Some(("Select a VPN profile before connecting.".to_string(), true));
+            cx.notify();
+            return;
+        };
 
-    fn select_profile(&mut self, profile_id: String, profile_name: String, cx: &mut Context<Self>) {
-        self.selected_profile_id = Some(profile_id);
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == selected_id)
+            .cloned()
+        else {
+            self.notice = Some((
+                "The selected VPN profile no longer exists.".to_string(),
+                true,
+            ));
+            self.selected_profile_id = None;
+            cx.notify();
+            return;
+        };
 
-        self.notice = Some((
-            format!("{profile_name} selected. VPN connection is not implemented yet."),
-            false,
-        ));
-
+        self.vpn_state = VpnState::Starting;
+        self.notice = Some((format!("Starting {}…", profile.name), false));
+        if let Err(error) = self.vpn_runtime.connect(profile) {
+            self.vpn_state = VpnState::Failed {
+                reason: error.clone(),
+            };
+            self.notice = Some((error, true));
+        }
         cx.notify();
     }
 
-    // --------------------------------------------------
-    // PROFILE DELETION
-    // --------------------------------------------------
+    fn request_disconnect(&mut self, cx: &mut Context<Self>) {
+        self.vpn_state = VpnState::Disconnecting;
+        self.notice = Some(("Disconnecting…".to_string(), false));
+        if let Err(error) = self.vpn_runtime.disconnect() {
+            self.vpn_state = VpnState::Failed {
+                reason: error.clone(),
+            };
+            self.notice = Some((error, true));
+        }
+        cx.notify();
+    }
+
+    fn toggle_connection(&mut self, cx: &mut Context<Self>) {
+        if matches!(&self.vpn_state, VpnState::Disconnecting) {
+            return;
+        }
+
+        let tunnel_may_be_active = self.active_profile_id.is_some()
+            || matches!(
+                &self.vpn_state,
+                VpnState::Starting
+                    | VpnState::Connecting
+                    | VpnState::Connected { .. }
+                    | VpnState::Reconnecting { .. }
+            );
+
+        if tunnel_may_be_active {
+            self.request_disconnect(cx);
+        } else {
+            self.request_connect(cx);
+        }
+    }
+
+    fn select_profile(&mut self, profile_id: String, profile_name: String, cx: &mut Context<Self>) {
+        self.selected_profile_id = Some(profile_id);
+        self.notice = Some((format!("{profile_name} selected."), false));
+        cx.notify();
+    }
 
     fn remove_profile(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        if self.active_profile_id.as_deref() == Some(profile_id.as_str()) {
+            self.notice = Some((
+                "Disconnect this profile before removing it.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+
         let updated_profiles: Vec<VpnProfile> = self
             .profiles
             .iter()
             .filter(|profile| profile.id != profile_id)
             .cloned()
             .collect();
-
         if updated_profiles.len() == self.profiles.len() {
             return;
         }
@@ -160,57 +237,41 @@ impl OpenVpnApp {
         match self.store.save(&updated_profiles) {
             Ok(()) => {
                 self.profiles = updated_profiles;
-
                 if self.selected_profile_id.as_deref() == Some(profile_id.as_str()) {
                     self.selected_profile_id = None;
                 }
-
                 self.notice = Some(("Profile removed successfully.".to_string(), false));
             }
-
             Err(error) => {
-                self.notice = Some((format!("Could not remove profile: {error:#}"), true));
+                self.notice = Some((format!("Could not remove profile: {error:#}"), true))
             }
         }
-
         cx.notify();
     }
 
-    // --------------------------------------------------
-    // PROFILE IMPORT
-    // --------------------------------------------------
-
     fn import_profile(&mut self, cx: &mut Context<Self>) {
         let store = self.store.clone();
-
-        // Start an asynchronous task.
         cx.spawn(async move |this, cx| {
             let selected_file = AsyncFileDialog::new()
                 .set_title("Import OpenVPN profile")
                 .add_filter("OpenVPN configuration", &["ovpn"])
                 .pick_file()
                 .await;
-
             let Some(file) = selected_file else {
                 return;
             };
 
             let path = file.path().to_path_buf();
-
-            // Read file contents asynchronously.
             let bytes = file.read().await;
-
             let result = if bytes.len() > MAX_PROFILE_SIZE_BYTES {
                 Err(anyhow!("Configuration exceeds the 4 MiB import limit"))
             } else {
                 match String::from_utf8(bytes) {
                     Ok(contents) => parse_ovpn(&path, &contents),
-
                     Err(error) => Err(anyhow!("Configuration is not valid UTF-8: {error}")),
                 }
             };
 
-            // Return to the application entity.
             let _ = this.update(cx, |app, cx| {
                 match result {
                     Ok(profile) => {
@@ -218,61 +279,43 @@ impl OpenVpnApp {
                             .profiles
                             .iter()
                             .any(|existing| existing.source_path == profile.source_path);
-
                         if duplicate {
                             app.notice =
                                 Some(("This profile is already imported.".to_string(), true));
                         } else {
                             let profile_name = profile.name.clone();
-
                             let mut updated_profiles = app.profiles.clone();
-
                             updated_profiles.push(profile);
-
                             match store.save(&updated_profiles) {
                                 Ok(()) => {
                                     app.profiles = updated_profiles;
-
                                     app.notice = Some((
                                         format!("{profile_name} imported successfully."),
                                         false,
                                     ));
                                 }
-
                                 Err(error) => {
                                     app.notice =
-                                        Some((format!("Could not save profile: {error:#}"), true));
+                                        Some((format!("Could not save profile: {error:#}"), true))
                                 }
                             }
                         }
                     }
-
-                    Err(error) => {
-                        app.notice = Some((format!("Import failed: {error:#}"), true));
-                    }
+                    Err(error) => app.notice = Some((format!("Import failed: {error:#}"), true)),
                 }
-
                 cx.notify();
             });
         })
         .detach();
     }
 
-    // --------------------------------------------------
-    // PROFILE ROW
-    // --------------------------------------------------
-
     fn profile_row(&self, profile: &VpnProfile, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected_profile_id.as_deref() == Some(profile.id.as_str());
-
+        let active = self.active_profile_id.as_deref() == Some(profile.id.as_str());
         let profile_id = profile.id.clone();
-
         let select_id = profile.id.clone();
         let select_name = profile.name.clone();
-
         let remove_id = profile.id.clone();
-
-        let background = if selected { 0x1D3047 } else { PANEL };
 
         let endpoint_summary = if profile.remotes.is_empty() {
             "No remote endpoint detected".to_string()
@@ -285,24 +328,43 @@ impl OpenVpnApp {
                         .port
                         .map(|port| port.to_string())
                         .unwrap_or_else(|| "default".to_string());
-
                     format!("{}:{}", remote.host, port)
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-
         let protocol = profile
             .protocol
             .clone()
             .unwrap_or_else(|| "Unknown".to_string());
-
         let device = profile
             .device
             .clone()
             .unwrap_or_else(|| "Unknown".to_string());
-
         let source_path = profile.source_path.display().to_string();
+        let background = if active {
+            0x1D3A32
+        } else if selected {
+            0x1D3047
+        } else {
+            PANEL
+        };
+
+        let profile_badge = if active {
+            div()
+                .text_xs()
+                .text_color(rgb(GREEN))
+                .child("ACTIVE")
+                .into_any_element()
+        } else if selected {
+            div()
+                .text_xs()
+                .text_color(rgb(BLUE))
+                .child("SELECTED")
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
 
         div()
             .id(format!("profile-row-{profile_id}"))
@@ -316,7 +378,6 @@ impl OpenVpnApp {
             .bg(rgb(background))
             .border_1()
             .border_color(rgb(PANEL_BORDER))
-            // Profile information
             .child(
                 div()
                     .flex()
@@ -325,9 +386,16 @@ impl OpenVpnApp {
                     .flex_1()
                     .child(
                         div()
-                            .text_base()
-                            .text_color(rgb(TEXT))
-                            .child(profile.name.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(TEXT))
+                                    .child(profile.name.clone()),
+                            )
+                            .child(profile_badge),
                     )
                     .child(
                         div()
@@ -343,13 +411,11 @@ impl OpenVpnApp {
                     )
                     .child(div().text_xs().text_color(rgb(MUTED)).child(source_path)),
             )
-            // Actions
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    // Select
                     .child(
                         div()
                             .id(format!("select-{profile_id}"))
@@ -364,7 +430,6 @@ impl OpenVpnApp {
                             }))
                             .child(if selected { "Selected" } else { "Select" }),
                     )
-                    // Remove
                     .child(
                         div()
                             .id(format!("remove-{profile_id}"))
@@ -382,21 +447,12 @@ impl OpenVpnApp {
             )
     }
 
-    // --------------------------------------------------
-    // PROFILES PAGE
-    // --------------------------------------------------
-
     fn profiles_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.profiles.len();
-
-        // Build profile row elements.
         let mut profile_rows = Vec::new();
-
         for profile in &self.profiles {
             profile_rows.push(self.profile_row(profile, cx).into_any_element());
         }
-
-        // Empty state.
         if profile_rows.is_empty() {
             profile_rows.push(
                 div()
@@ -411,7 +467,7 @@ impl OpenVpnApp {
                     .items_center()
                     .child(
                         div()
-                            .text_base()
+                            .text_sm()
                             .text_color(rgb(TEXT))
                             .child("No profiles imported"),
                     )
@@ -424,30 +480,25 @@ impl OpenVpnApp {
                     .into_any_element(),
             );
         }
-
-        // Import feedback.
-        let notice_element = match self.notice.clone() {
-            Some((message, is_error)) => {
-                let foreground = if is_error { RED } else { GREEN };
-
+        let notice_element = self
+            .notice
+            .as_ref()
+            .map(|(message, is_error)| {
                 div()
                     .p_3()
                     .rounded_md()
                     .bg(rgb(PANEL))
-                    .text_color(rgb(foreground))
+                    .text_color(rgb(if *is_error { RED } else { GREEN }))
                     .text_sm()
-                    .child(message)
+                    .child(message.clone())
                     .into_any_element()
-            }
-
-            None => div().into_any_element(),
-        };
+            })
+            .unwrap_or_else(|| div().into_any_element());
 
         div()
             .flex()
             .flex_col()
             .gap_5()
-            // Page heading
             .child(
                 div()
                     .flex()
@@ -466,7 +517,6 @@ impl OpenVpnApp {
                                     .child(format!("{count} imported profiles")),
                             ),
                     )
-                    // Import button
                     .child(
                         div()
                             .id("import-profile")
@@ -477,20 +527,13 @@ impl OpenVpnApp {
                             .text_color(rgb(TEXT))
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x2563EB)))
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.import_profile(cx);
-                            }))
+                            .on_click(cx.listener(|app, _, _, cx| app.import_profile(cx)))
                             .child("+ Import .ovpn"),
                     ),
             )
             .child(notice_element)
-            // Profiles list
             .child(div().flex().flex_col().gap_3().children(profile_rows))
     }
-
-    // --------------------------------------------------
-    // DASHBOARD
-    // --------------------------------------------------
 
     fn dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected_profile = self
@@ -500,7 +543,64 @@ impl OpenVpnApp {
             .map(|profile| profile.name.clone())
             .unwrap_or_else(|| "No profile selected".to_string());
 
+        let (state_label, state_color) = match &self.vpn_state {
+            VpnState::Connected { .. } => ("Connected", GREEN),
+            VpnState::Failed { .. } => ("Failed", RED),
+            VpnState::Starting => ("Starting", AMBER),
+            VpnState::Connecting => ("Connecting", AMBER),
+            VpnState::Reconnecting { .. } => ("Reconnecting", AMBER),
+            VpnState::Disconnecting => ("Disconnecting", AMBER),
+            VpnState::Disconnected => ("Disconnected", MUTED),
+        };
+
+        let connection_details = match &self.vpn_state {
+            VpnState::Connected { local_ip, remote } => format!(
+                "Tunnel IP: {} · Remote: {}",
+                local_ip.as_deref().unwrap_or("unknown"),
+                remote.as_deref().unwrap_or("unknown"),
+            ),
+            VpnState::Failed { reason } => reason.clone(),
+            VpnState::Reconnecting { reason } => reason
+                .clone()
+                .unwrap_or_else(|| "Re-establishing tunnel".to_string()),
+            _ => format!("Selected profile: {selected_profile}"),
+        };
+
+        let (button_label, button_color) = if matches!(&self.vpn_state, VpnState::Disconnecting) {
+            ("Disconnecting…", 0x475569)
+        } else if self.active_profile_id.is_some()
+            || matches!(
+                &self.vpn_state,
+                VpnState::Starting
+                    | VpnState::Connecting
+                    | VpnState::Connected { .. }
+                    | VpnState::Reconnecting { .. }
+            )
+        {
+            ("Disconnect", 0xB45309)
+        } else {
+            ("Connect", BLUE)
+        };
         let profile_count = self.profiles.len().to_string();
+        let notice_element = self
+            .notice
+            .as_ref()
+            .map(|(message, is_error)| {
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(PANEL))
+                    .text_sm()
+                    .text_color(rgb(if *is_error { RED } else { GREEN }))
+                    .child(message.clone())
+                    .into_any_element()
+            })
+            .unwrap_or_else(|| div().into_any_element());
+        let latest_log = self
+            .logs
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "No OpenVPN events yet.".to_string());
 
         div()
             .flex()
@@ -513,7 +613,7 @@ impl OpenVpnApp {
                     .text_color(rgb(MUTED))
                     .child("Manage your VPN connections."),
             )
-            // Connection panel
+            .child(notice_element)
             .child(
                 div()
                     .flex()
@@ -529,37 +629,40 @@ impl OpenVpnApp {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(div().size(px(12.0)).rounded_full().bg(rgb(MUTED)))
-                            .child(div().text_lg().text_color(rgb(TEXT)).child("Disconnected")),
+                            .child(div().size(px(12.0)).rounded_full().bg(rgb(state_color)))
+                            .child(div().text_lg().text_color(rgb(TEXT)).child(state_label)),
                     )
                     .child(
                         div()
                             .text_sm()
                             .text_color(rgb(MUTED))
-                            .child(format!("Selected profile: {selected_profile}")),
+                            .child(connection_details),
                     )
                     .child(
                         div()
                             .flex()
                             .gap_2()
-                            // Not connected to the VPN engine yet.
                             .child(
                                 div()
+                                    .id("connection-toggle")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgb(button_color))
+                                    .text_color(rgb(TEXT))
+                                    .cursor_pointer()
+                                    .on_click(
+                                        cx.listener(|app, _, _, cx| app.toggle_connection(cx)),
+                                    )
+                                    .child(button_label),
+                            )
+                            .child(
+                                div()
+                                    .id("dashboard-manage-profiles")
                                     .px_4()
                                     .py_2()
                                     .rounded_md()
                                     .bg(rgb(0x334155))
-                                    .text_color(rgb(MUTED))
-                                    .child("Connect — Coming soon"),
-                            )
-                            // Manage profiles.
-                            .child(
-                                div()
-                                    .id("manage-profiles")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgb(BLUE))
                                     .text_color(rgb(TEXT))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|app, _, _, cx| {
@@ -570,22 +673,96 @@ impl OpenVpnApp {
                             ),
                     ),
             )
-            .child(Self::stat_card(
-                "Download",
-                "0 B".to_string(),
-                "Total received",
-            ))
-            .child(Self::stat_card("Upload", "0 B".to_string(), "Total sent"))
-            .child(Self::stat_card(
-                "Profiles",
-                profile_count,
-                "Available configurations",
-            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(Self::stat_card(
+                        "Download",
+                        format_bytes(self.bytes_in),
+                        "Received from VPN",
+                    ))
+                    .child(Self::stat_card(
+                        "Upload",
+                        format_bytes(self.bytes_out),
+                        "Sent through VPN",
+                    ))
+                    .child(Self::stat_card(
+                        "Profiles",
+                        profile_count,
+                        "Available configurations",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_lg()
+                            .text_color(rgb(TEXT))
+                            .child("Recent activity"),
+                    )
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(rgb(PANEL))
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(latest_log),
+                    ),
+            )
     }
 
-    // --------------------------------------------------
-    // PLACEHOLDER PAGES
-    // --------------------------------------------------
+    fn logs_page(&self) -> impl IntoElement {
+        let rows: Vec<_> = self
+            .logs
+            .iter()
+            .rev()
+            .take(100)
+            .map(|line| {
+                div()
+                    .w_full()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(rgb(PANEL_BORDER))
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(line.clone())
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_2xl()
+                    .text_color(rgb(TEXT))
+                    .child("Connection Logs"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("Most recent OpenVPN management events appear first."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(PANEL_BORDER))
+                    .children(rows),
+            )
+    }
 
     fn placeholder_page(&self, page: &'static str) -> impl IntoElement {
         div()
@@ -602,19 +779,28 @@ impl OpenVpnApp {
     }
 }
 
-// --------------------------------------------------
-// GPUI RENDER
-// --------------------------------------------------
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
 
 impl Render for OpenVpnApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selected_page = self.selected_page;
-
         let page_content = match selected_page {
             "Dashboard" => self.dashboard(cx).into_any_element(),
-
             "Profiles" => self.profiles_page(cx).into_any_element(),
-
+            "Logs" => self.logs_page().into_any_element(),
             other => self.placeholder_page(other).into_any_element(),
         };
 
@@ -623,7 +809,6 @@ impl Render for OpenVpnApp {
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            // Sidebar
             .child(
                 div()
                     .flex()
@@ -635,7 +820,6 @@ impl Render for OpenVpnApp {
                     .bg(rgb(SIDEBAR))
                     .border_r_1()
                     .border_color(rgb(PANEL_BORDER))
-                    // Branding
                     .child(
                         div()
                             .flex()
@@ -665,7 +849,6 @@ impl Render for OpenVpnApp {
                                     ),
                             ),
                     )
-                    // Navigation
                     .child(
                         div()
                             .flex()
@@ -691,7 +874,6 @@ impl Render for OpenVpnApp {
                                 cx,
                             )),
                     )
-                    // Footer
                     .child(
                         div()
                             .mt_auto()
@@ -700,7 +882,6 @@ impl Render for OpenVpnApp {
                             .child("OpenRusty v0.1.0"),
                     ),
             )
-            // Main content
             .child(
                 div()
                     .flex()
@@ -709,7 +890,6 @@ impl Render for OpenVpnApp {
                     .h_full()
                     .p_6()
                     .gap_5()
-                    // Top header
                     .child(
                         div()
                             .flex()
@@ -729,17 +909,13 @@ impl Render for OpenVpnApp {
                                     .bg(rgb(PANEL))
                                     .text_sm()
                                     .text_color(rgb(MUTED))
-                                    .child("Engine: Not started"),
+                                    .child(format!("Engine: {}", self.vpn_state)),
                             ),
                     )
                     .child(page_content),
             )
     }
 }
-
-// --------------------------------------------------
-// ENTRY POINT
-// --------------------------------------------------
 
 fn main() {
     let store = ProfileStore::new().expect("Could not initialize profile storage");
@@ -748,18 +924,15 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
-
             let store = store.clone();
-
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|_| OpenVpnApp::new(store)),
+                move |_, cx| cx.new(move |cx| OpenVpnApp::new(store, cx)),
             )
             .detach_and_log_err(cx);
-
             cx.activate(true);
         });
 }

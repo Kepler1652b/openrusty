@@ -28,3 +28,6 @@ directories = "6"
 
 # Error handling
 anyhow = "1"
+async-channel = "2"
+dialog = "0.3"
+zeroize = "1"

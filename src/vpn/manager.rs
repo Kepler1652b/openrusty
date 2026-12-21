@@ -54,6 +54,30 @@ impl VpnManager {
             .map(|session| session.profile_id.as_str())
     }
 
+    pub fn provide_auth_credentials(&mut self, username: &str, password: &str) -> Result<()> {
+        let session = self.session.as_mut().context("no active OpenVPN session")?;
+        session
+            .management
+            .send_auth_credentials(username, password)
+            .context("could not send VPN authentication credentials")
+    }
+
+    pub fn provide_auth_username(&mut self, username: &str) -> Result<()> {
+        let session = self.session.as_mut().context("no active OpenVPN session")?;
+        session
+            .management
+            .send_auth_username(username)
+            .context("could not send VPN authentication username")
+    }
+
+    pub fn provide_private_key_password(&mut self, password: &str) -> Result<()> {
+        let session = self.session.as_mut().context("no active OpenVPN session")?;
+        session
+            .management
+            .send_private_key_password(password)
+            .context("could not send private-key passphrase")
+    }
+
     pub fn is_running(&self) -> bool {
         self.session.is_some()
     }
