@@ -1,4 +1,5 @@
-mod profiles;
+pub mod profiles;
+pub mod vpn;
 
 use gpui::{
     App, AppContext, Bounds, Context, InteractiveElement, IntoElement, ParentElement, QuitMode,
