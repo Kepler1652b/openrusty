@@ -31,6 +31,7 @@ anyhow = "1"
 async-channel = "2"
 dialog = "0.3"
 zeroize = "1"
+keyring = { version = "3", default-features = false, features = ["sync-secret-service"] }
 
 # Linux system tray (KSNI backend avoids GTK/AppIndicator development libraries)
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }

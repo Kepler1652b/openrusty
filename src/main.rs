@@ -1,3 +1,4 @@
+mod credentials;
 mod preferences;
 pub mod profiles;
 mod tray;
@@ -20,6 +21,7 @@ use dialog::{DialogBox, backends::Zenity};
 use gpui_platform::application;
 use rfd::AsyncFileDialog;
 
+use credentials::{CredentialPolicy, CredentialStore};
 use preferences::{PreferencesStore, UiPreferences};
 use profiles::{MAX_PROFILE_SIZE_BYTES, ProfileStore, ProxyEndpoint, VpnProfile, parse_ovpn};
 use tray::{TrayAction, start_tray};
@@ -136,6 +138,7 @@ struct OpenVpnApp {
     notice: Option<(String, bool)>,
     preferences: UiPreferences,
     preferences_store: PreferencesStore,
+    credential_store: CredentialStore,
     tray_available: bool,
     log_filter: &'static str,
     log_search_query: String,
@@ -228,6 +231,7 @@ impl OpenVpnApp {
             notice,
             preferences,
             preferences_store,
+            credential_store: CredentialStore::new(),
             tray_available,
             log_filter: "All",
             log_search_query: String::new(),
@@ -379,7 +383,10 @@ impl OpenVpnApp {
 
         self.vpn_state = VpnState::Starting;
         self.notice = Some((format!("Starting {}…", profile.name), false));
-        if let Err(error) = self.vpn_runtime.connect(profile) {
+        if let Err(error) = self
+            .vpn_runtime
+            .connect(profile, self.preferences.credential_policy)
+        {
             self.vpn_state = VpnState::Failed {
                 reason: error.clone(),
             };
@@ -453,7 +460,18 @@ impl OpenVpnApp {
                 if self.selected_profile_id.as_deref() == Some(profile_id.as_str()) {
                     self.selected_profile_id = None;
                 }
-                self.notice = Some(("Profile removed successfully.".to_string(), false));
+                self.notice = match self.credential_store.delete(&profile_id) {
+                    Ok(()) => Some((
+                        "Profile and any saved credentials removed successfully.".to_string(),
+                        false,
+                    )),
+                    Err(error) => Some((
+                        format!(
+                            "Profile removed, but saved credentials could not be deleted: {error}"
+                        ),
+                        true,
+                    )),
+                };
             }
             Err(error) => {
                 self.notice = Some((format!("Could not remove profile: {error:#}"), true))
@@ -563,8 +581,6 @@ impl OpenVpnApp {
         };
 
         profile.favorite = !profile.favorite;
-
-        // Copy the value so the mutable borrow ends before saving.
         let is_favorite = profile.favorite;
 
         match self.store.save(&updated) {
@@ -1467,7 +1483,161 @@ impl OpenVpnApp {
             }))
     }
 
+    fn credential_policy_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.preferences.credential_policy;
+        div()
+            .id("credential-policy-selector")
+            .flex()
+            .items_center()
+            .justify_between()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(PANEL_BORDER))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(0x1D293B)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT))
+                            .child("VPN credential storage"),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(match current {
+                        CredentialPolicy::AskEveryTime => {
+                            "Do not retain credentials after authentication."
+                        }
+                        CredentialPolicy::Session => {
+                            "Keep credentials in memory until OpenRusty exits."
+                        }
+                        CredentialPolicy::Secure => {
+                            "Use the Linux desktop Secret Service. No plaintext fallback."
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(0x1E3A5F))
+                    .text_color(rgb(BLUE))
+                    .text_xs()
+                    .child(current.label()),
+            )
+            .on_click(cx.listener(|app, _, _, cx| {
+                let previous = app.preferences.credential_policy;
+                let next = previous.next();
+                if previous == CredentialPolicy::Secure && next == CredentialPolicy::AskEveryTime {
+                    let mut failures = Vec::new();
+                    for profile in &app.profiles {
+                        if let Err(error) = app.credential_store.delete(&profile.id) {
+                            failures.push(format!("{}: {error}", profile.name));
+                        }
+                    }
+                    if !failures.is_empty() {
+                        app.notice = Some((
+                            format!(
+                                "Could not disable persistent storage completely: {}",
+                                failures.join("; ")
+                            ),
+                            true,
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                }
+                app.preferences.credential_policy = next;
+                match app.preferences_store.save(&app.preferences) {
+                    Ok(()) => {
+                        app.notice = Some((
+                            format!(
+                                "Credential policy: {}.",
+                                app.preferences.credential_policy.label()
+                            ),
+                            false,
+                        ))
+                    }
+                    Err(error) => {
+                        app.notice =
+                            Some((format!("Could not save credential policy: {error:#}"), true))
+                    }
+                }
+                cx.notify();
+            }))
+    }
+
+    fn credential_manager_row(
+        &self,
+        profile_id: String,
+        profile_name: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let store = self.credential_store;
+        let label = profile_name.clone();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(PANEL_BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_1()
+                    .child(div().text_sm().text_color(rgb(TEXT)).child(profile_name))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Remove any saved username/password for this profile from the desktop keyring.")),
+            )
+            .child(
+div()
+    .id("remove-saved-credentials")
+    .px_3()
+    .py_2()
+    .rounded_md()
+    .bg(rgb(0x7F1D1D))
+    .text_color(rgb(RED))
+    .text_xs()
+    .child("Remove saved")
+    .cursor_pointer()
+    .on_click(cx.listener(move |app, _, _, cx| {
+                        match store.delete(&profile_id) {
+                            Ok(()) => app.notice = Some((format!("Saved credentials removed for {label}."), false)),
+                            Err(error) => app.notice = Some((format!("Could not remove credentials: {error}"), true)),
+                        }
+                        cx.notify();
+                    })),
+            )
+    }
+
     fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let credential_rows = if self.profiles.is_empty() {
+            vec![
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Import a VPN profile to manage its saved credentials.")
+                    .into_any_element(),
+            ]
+        } else {
+            self.profiles
+                .iter()
+                .map(|profile| {
+                    self.credential_manager_row(profile.id.clone(), profile.name.clone(), cx)
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>()
+        };
         div()
             .flex()
             .flex_col()
@@ -1504,6 +1674,10 @@ impl OpenVpnApp {
                 "setting-notifications",
                 cx,
             ))
+            .child(self.credential_policy_row(cx))
+            .child(div().text_base().text_color(rgb(TEXT)).child("Credential Manager"))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Remove credentials saved for individual VPN profiles. Secrets are held by your desktop keyring, never profiles.json."))
+            .children(credential_rows)
             .child(
                 div()
                     .p_3()

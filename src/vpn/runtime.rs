@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
@@ -8,6 +8,7 @@ use async_channel::Receiver;
 use dialog::{DialogBox, backends::Zenity};
 use zeroize::Zeroize;
 
+use crate::credentials::{CredentialPolicy, CredentialStore, Credentials};
 use crate::profiles::VpnProfile;
 
 use super::events::ManagementEvent;
@@ -29,7 +30,7 @@ pub struct VpnRuntimeUpdate {
 }
 
 enum VpnCommand {
-    Connect(VpnProfile),
+    Connect(VpnProfile, CredentialPolicy),
     Disconnect,
     Shutdown,
 }
@@ -46,16 +47,41 @@ impl VpnRuntime {
         let (command_tx, command_rx) = mpsc::channel();
         let (update_tx, update_rx) = async_channel::unbounded();
 
+        let panic_updates = update_tx.clone();
         thread::Builder::new()
             .name("openrusty-vpn-worker".to_string())
-            .spawn(move || worker_loop(command_rx, update_tx))?;
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    worker_loop(command_rx, update_tx);
+                }));
+                if result.is_err() {
+                    let mut logs = VecDeque::new();
+                    push_log(&mut logs, "VPN worker panicked; OpenVPN process ownership is being unwound.");
+                    let _ = publish(
+                        &panic_updates,
+                        VpnState::Failed {
+                            reason: "VPN worker terminated unexpectedly. Restart OpenRusty before reconnecting.".to_string(),
+                        },
+                        None,
+                        0,
+                        0,
+                        &logs,
+                        Some("The VPN worker stopped unexpectedly.".to_string()),
+                        true,
+                    );
+                }
+            })?;
 
         Ok((Self { command_tx }, update_rx))
     }
 
-    pub fn connect(&self, profile: VpnProfile) -> Result<(), String> {
+    pub fn connect(
+        &self,
+        profile: VpnProfile,
+        credential_policy: CredentialPolicy,
+    ) -> Result<(), String> {
         self.command_tx
-            .send(VpnCommand::Connect(profile))
+            .send(VpnCommand::Connect(profile, credential_policy))
             .map_err(|error| format!("VPN worker is unavailable: {error}"))
     }
 
@@ -120,6 +146,10 @@ fn prompt_secret(prompt: &str, title: &str) -> Result<Option<String>, String> {
 fn handle_password_request(
     manager: &mut VpnManager,
     prompt: &str,
+    profile_id: &str,
+    policy: CredentialPolicy,
+    session_credentials: &mut HashMap<String, Credentials>,
+    credential_store: &CredentialStore,
     logs: &mut VecDeque<String>,
 ) -> (String, bool) {
     if prompt.starts_with("Need 'Auth' username/password") {
@@ -131,50 +161,95 @@ fn handle_password_request(
             let _ = manager.disconnect();
             return ("This VPN requires a two-factor/challenge response. That flow is not implemented yet.".to_string(), true);
         }
-        match prompt_auth_credentials(prompt) {
-            Ok(Some((mut username, mut password))) => {
-                let result = manager.provide_auth_credentials(&username, &password);
-                username.zeroize();
-                password.zeroize();
-                match result {
-                    Ok(()) => {
-                        push_log(
-                            logs,
-                            "VPN username/password submitted to OpenVPN management interface.",
-                        );
-                        (
-                            "Credentials submitted. Waiting for server authentication…".to_string(),
-                            false,
-                        )
-                    }
-                    Err(error) => {
-                        push_log(
-                            logs,
-                            format!("Could not submit authentication credentials: {error:#}"),
-                        );
+        let loaded = match policy {
+            CredentialPolicy::AskEveryTime => Ok(None),
+            CredentialPolicy::Session => Ok(session_credentials.remove(profile_id)),
+            CredentialPolicy::Secure => credential_store.load(profile_id),
+        };
+        let credentials = match loaded {
+            Ok(Some(credentials)) => Some(credentials),
+            Ok(None) => match prompt_auth_credentials(prompt) {
+                Ok(Some((username, password))) => {
+                    let credentials = Credentials::new(username, password);
+                    let save_result = match policy {
+                        CredentialPolicy::AskEveryTime => Ok(()),
+                        CredentialPolicy::Session => {
+                            // The cache takes ownership after the current request is submitted.
+                            Ok(())
+                        }
+                        CredentialPolicy::Secure => credential_store.save(profile_id, &credentials),
+                    };
+                    if let Err(error) = save_result {
+                        push_log(logs, format!("Secure credential storage failed: {error}"));
                         let _ = manager.disconnect();
-                        (format!("Could not submit VPN credentials: {error:#}"), true)
+                        return (
+                            format!("Could not save credentials securely: {error}"),
+                            true,
+                        );
                     }
+                    Some(credentials)
                 }
-            }
-            Ok(None) => {
-                let _ = manager.disconnect();
-                push_log(logs, "VPN authentication cancelled by user.");
-                (
-                    "Authentication cancelled; VPN connection stopped.".to_string(),
-                    true,
-                )
-            }
+                Ok(None) => {
+                    let _ = manager.disconnect();
+                    push_log(logs, "VPN authentication cancelled by user.");
+                    return (
+                        "Authentication cancelled; VPN connection stopped.".to_string(),
+                        true,
+                    );
+                }
+                Err(error) => {
+                    let _ = manager.disconnect();
+                    push_log(logs, format!("Credential dialog failed: {error}"));
+                    return (
+                        format!(
+                            "Could not request VPN credentials: {error}. Install zenity and retry."
+                        ),
+                        true,
+                    );
+                }
+            },
             Err(error) => {
+                push_log(logs, format!("Could not access saved credentials: {error}"));
                 let _ = manager.disconnect();
-                push_log(logs, format!("Credential dialog failed: {error}"));
-                (
+                return (
                     format!(
-                        "Could not request VPN credentials: {error}. Install zenity and retry."
+                        "Could not access the desktop keyring: {error}. Unlock or configure your Secret Service, then retry."
                     ),
                     true,
-                )
+                );
             }
+        };
+        if let Some(credentials) = credentials {
+            let result =
+                manager.provide_auth_credentials(credentials.username(), credentials.password());
+            match result {
+                Ok(()) => {
+                    if policy == CredentialPolicy::Session {
+                        session_credentials.insert(profile_id.to_string(), credentials);
+                    }
+                    push_log(
+                        logs,
+                        "VPN authentication credentials submitted; values were not logged.",
+                    );
+                    (
+                        "Credentials submitted. Waiting for server authentication…".to_string(),
+                        false,
+                    )
+                }
+                Err(error) => {
+                    if policy == CredentialPolicy::Secure {
+                        let _ = credential_store.delete(profile_id);
+                    }
+                    push_log(
+                        logs,
+                        format!("Could not submit authentication credentials: {error:#}"),
+                    );
+                    let _ = manager.disconnect();
+                    (format!("Could not submit VPN credentials: {error:#}"), true)
+                }
+            }
+        } else {
+            ("No credentials were supplied.".to_string(), true)
         }
     } else if prompt.starts_with("Need 'Auth' username") {
         let backend = Zenity::new();
@@ -249,6 +324,10 @@ fn handle_password_request(
             }
         }
     } else if prompt.starts_with("Verification Failed") {
+        session_credentials.remove(profile_id);
+        if policy == CredentialPolicy::Secure {
+            let _ = credential_store.delete(profile_id);
+        }
         push_log(
             logs,
             "OpenVPN reported that supplied credentials were rejected.",
@@ -299,6 +378,9 @@ fn worker_loop(
     updates: async_channel::Sender<VpnRuntimeUpdate>,
 ) {
     let mut manager = VpnManager::default();
+    let credential_store = CredentialStore::new();
+    let mut session_credentials: HashMap<String, Credentials> = HashMap::new();
+    let mut active_credential_policy = CredentialPolicy::AskEveryTime;
     let mut active_profile_id: Option<String> = None;
     let mut bytes_in = 0_u64;
     let mut bytes_out = 0_u64;
@@ -309,12 +391,13 @@ fn worker_loop(
 
     loop {
         match commands.recv_timeout(COMMAND_POLL_INTERVAL) {
-            Ok(VpnCommand::Connect(profile)) => {
+            Ok(VpnCommand::Connect(profile, credential_policy)) => {
                 if manager.is_running() {
                     notice = Some("An OpenVPN session is already running.".to_string());
                     notice_is_error = true;
                 } else {
                     active_profile_id = Some(profile.id.clone());
+                    active_credential_policy = credential_policy;
                     notice = Some(format!("Starting {}…", profile.name));
                     notice_is_error = false;
                     push_log(&mut logs, format!("Starting profile: {}", profile.name));
@@ -449,8 +532,16 @@ fn worker_loop(
                                 }
                             }
                             ManagementEvent::Password(prompt) => {
-                                let (message, is_error) =
-                                    handle_password_request(&mut manager, &prompt, &mut logs);
+                                let profile_id = active_profile_id.as_deref().unwrap_or_default();
+                                let (message, is_error) = handle_password_request(
+                                    &mut manager,
+                                    &prompt,
+                                    profile_id,
+                                    active_credential_policy,
+                                    &mut session_credentials,
+                                    &credential_store,
+                                    &mut logs,
+                                );
                                 notice = Some(message);
                                 notice_is_error = is_error;
                             }
