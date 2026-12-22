@@ -1,3 +1,4 @@
+use crate::credentials::CredentialPolicy;
 use std::fs;
 use std::path::PathBuf;
 
@@ -11,6 +12,7 @@ pub struct UiPreferences {
     pub reduce_motion: bool,
     pub close_to_tray: bool,
     pub show_notifications: bool,
+    pub credential_policy: CredentialPolicy,
 }
 
 impl Default for UiPreferences {
@@ -19,6 +21,7 @@ impl Default for UiPreferences {
             reduce_motion: false,
             close_to_tray: false,
             show_notifications: true,
+            credential_policy: CredentialPolicy::AskEveryTime,
         }
     }
 }
