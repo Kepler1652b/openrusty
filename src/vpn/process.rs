@@ -47,6 +47,8 @@ impl OpenVpnProcess {
             .parent()
             .context("VPN configuration has no parent directory")?;
 
+        let option_args = profile.options.to_cli_args()?;
+
         let child_result = Command::new(openvpn_binary)
             .arg("--config")
             .arg(&profile.source_path)
@@ -57,13 +59,7 @@ impl OpenVpnProcess {
             .arg("--management-query-passwords")
             .arg("--management-log-cache")
             .arg("200")
-            .arg("--verb")
-            .arg("4")
-            .arg("--data-ciphers")
-            .arg("AES-256-GCM:AES-128-GCM:AES-256-CBC")
-            .arg("--auth-retry")
-            .arg("interact")
-            .arg("--auth-nocache")
+            .args(option_args)
             .current_dir(config_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())

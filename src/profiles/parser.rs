@@ -117,6 +117,9 @@ pub fn parse_ovpn(path: &Path, contents: &str) -> Result<VpnProfile> {
         protocol,
         device,
         remotes,
+        favorite: false,
+        category: "General".to_string(),
+        options: Default::default(),
     })
 }
 
@@ -140,6 +143,8 @@ mod tests {
         assert_eq!(profile.name, "germany");
         assert_eq!(profile.protocol.as_deref(), Some("udp"));
         assert_eq!(profile.device.as_deref(), Some("tun"));
+        assert_eq!(profile.category, "General");
+        assert!(!profile.favorite);
 
         assert_eq!(profile.remotes.len(), 1);
         assert_eq!(profile.remotes[0].host, "vpn.example.com");
